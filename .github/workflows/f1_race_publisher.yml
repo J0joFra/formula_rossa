@@ -154,6 +154,9 @@ jobs:
           # Se manca, il bot sceglie il primo disponibile della sua lista.
           GROQ_MODEL: ${{ vars.GROQ_MODEL }}
           FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          # Copia degli articoli su Supabase per l'app GridUp (facoltativa).
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           F1_MODE: ${{ steps.detect_mode.outputs.mode }}
           GP_NAME: ${{ steps.detect_mode.outputs.gp }}
           FIREBASE_CREDENTIALS: F1bot/firebase-credentials.json

@@ -27,6 +27,7 @@ import groq
 import firebase_admin
 from firebase_admin import credentials, firestore
 import json, hashlib, re, time, logging, argparse, schedule
+import urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 
@@ -56,6 +57,10 @@ RUN_EVERY_HOURS      = 4
 FIRESTORE_COLLECTION = "news"
 FIREBASE_CREDENTIALS = os.getenv("FIREBASE_CREDENTIALS", "firebase-credentials.json")
 GROQ_API_KEY         = os.getenv("GROQ_API_KEY")
+# Copia degli articoli su Supabase, da cui li legge l'app GridUp. Facoltativa:
+# senza queste due variabili il bot pubblica solo su Firestore, come prima.
+SUPABASE_URL         = (os.getenv("SUPABASE_URL") or "").rstrip("/")
+SUPABASE_KEY         = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 
 # Modelli Groq in ordine di preferenza. Groq ritira i modelli senza troppo
 # preavviso: a ottobre 2026 "llama-3.3-70b-versatile" ha cominciato a
@@ -677,6 +682,75 @@ def purge_old_articles(db, days: int = RETENTION_DAYS) -> int:
         log.info(f"Archivio: nessun articolo più vecchio di {days} giorni.")
     return eliminati
 
+# ─── COPIA SU SUPABASE (per l'app GridUp) ──────────────────────────────────────
+# Il sito legge gli articoli da Firestore; l'app GridUp legge tutto da Supabase.
+# Invece di dare all'app anche Firebase, il bot tiene allineata la tabella
+# `news` di Supabase (stesse colonne, slug unico, lettura pubblica): a ogni giro
+# copia tutto quello che c'è in Firestore e toglie quello che non c'è più.
+# Senza credenziali Supabase non fa niente, e un errore qui non ferma mai la
+# pubblicazione sul sito.
+
+def _supabase(method: str, path: str, body=None, prefer: str = "return=minimal"):
+    req = urllib.request.Request(
+        f"{SUPABASE_URL}/rest/v1/{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Prefer": prefer,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else None
+
+def _iso(v):
+    if v is None:
+        return None
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return str(v)
+
+def sync_to_supabase(db) -> None:
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        log.info("Supabase: credenziali assenti, copia per GridUp saltata.")
+        return
+    try:
+        rows = []
+        for doc in db.collection(FIRESTORE_COLLECTION).stream():
+            d = doc.to_dict() or {}
+            if not d.get("slug") or d.get("status", "published") != "published":
+                continue
+            rows.append({
+                "slug":         d["slug"],
+                "title":        d.get("title", ""),
+                "excerpt":      d.get("excerpt", ""),
+                "html_content": d.get("html_content", ""),
+                "tags":         d.get("tags") or [],
+                "author":       d.get("author") or "Redazione Formula Rossa",
+                "published_at": _iso(d.get("published_at")),
+                "cover_image":  d.get("cover_image") or None,
+                "type":         d.get("type") or "digest",
+            })
+        if rows:
+            _supabase("POST", "news?on_conflict=slug", rows,
+                      prefer="resolution=merge-duplicates,return=minimal")
+        # Via da Supabase quello che Firestore non ha più (scaduti o cancellati).
+        present = {r["slug"] for r in rows}
+        existing = _supabase("GET", "news?select=slug", prefer="return=representation") or []
+        stale = [e["slug"] for e in existing if e.get("slug") not in present]
+        for i in range(0, len(stale), 50):
+            parte = ",".join('"' + sl.replace('"', '') + '"' for sl in stale[i:i + 50])
+            _supabase("DELETE", "news?slug=in.(" + urllib.parse.quote(parte, safe=",()\"") + ")")
+        log.info(f"Supabase: {len(rows)} articoli copiati per GridUp, {len(stale)} tolti.")
+    except urllib.error.HTTPError as e:
+        log.error(f"Supabase: copia non riuscita (HTTP {e.code}): {e.read().decode(errors='replace')[:300]}")
+    except Exception as e:
+        log.error(f"Supabase: copia non riuscita: {e}")
+
 # ─── CICLO PRINCIPALE ──────────────────────────────────────────────────────────
 
 def run(mode: str = "normale", gp_name: str = "") -> bool:
@@ -694,6 +768,7 @@ def run(mode: str = "normale", gp_name: str = "") -> bool:
 
     if not articles:
         log.info("Nessuna notizia nuova degli ultimi 2 giorni.")
+        sync_to_supabase(db)
         return True
 
     digest = generate_digest(articles, mode=mode, gp_name=gp_name)
@@ -702,6 +777,7 @@ def run(mode: str = "normale", gp_name: str = "") -> bool:
         return False
 
     success = publish_to_firestore(digest, db, mode=mode)
+    sync_to_supabase(db)
 
     if success:
         for art in articles:
@@ -723,7 +799,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.purge_only:
-        purge_old_articles(init_firebase())
+        _db = init_firebase()
+        purge_old_articles(_db)
+        sync_to_supabase(_db)
     elif args.daemon:
         log.info(f"Daemon attivo ogni {RUN_EVERY_HOURS}h | modalità: {args.mode}")
         run(mode=args.mode, gp_name=args.gp)

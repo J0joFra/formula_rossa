@@ -29,6 +29,9 @@ jobs:
       - name: Elimina gli articoli scaduti
         env:
           FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          # Copia degli articoli su Supabase per l'app GridUp (facoltativa).
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FIREBASE_CREDENTIALS: F1bot/firebase-credentials.json
         run: |
           echo "$FIREBASE_CREDENTIALS_JSON" > F1bot/firebase-credentials.json
